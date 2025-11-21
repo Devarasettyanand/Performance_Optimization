@@ -1,0 +1,60 @@
+ADVANCED SNOWFLAKE PERFORMANCE TROUBLESHOOTING.
+
+1. MINIMIZE WAREHOUSE SPILLING (Most underrated)
+2. Use RESULT CACHE Correctly (Huge cost savings)
+3. Use SEARCH OPTIMIZATION for High-Cardinality Columns.
+ALTER TABLE fact_orders_flat ADD SEARCH OPTIMIZATION ON (customer_id);
+
+4. Eliminate CROSS-JOINS & Poor JOIN Order (Invisible Killer)
+Wrong:
+SELECT *
+FROM big_table b 
+JOIN small_table s ON ...
+
+Correct:
+SELECT *
+FROM small_table s 
+JOIN big_table b ON ...
+
+5. Optimize COPY INTO Batch Size for Faster Ingestion
+Rule:Load 100–250 MB files, NOT 1 GB or 5 MB.
+
+6. Use MATERIALIZED VIEWS Carefully (Most abused feature)
+
+7. Rewrite Slow Window Functions.
+ROW_NUMBER() OVER (PARTITION BY customer_id ORDER BY order_date)
+Pre-aggregate customer_id → reduce rows | Use QUALIFY to avoid extra scans | Use clustering on customer_id
+
+8. Use DYNAMIC TABLES 
+CREATE DYNAMIC TABLE daily_sales_d AS 
+SELECT order_date, SUM(amount) 
+FROM fact_orders_flat
+GROUP BY 1
+TARGET_LAG = '5 minutes';
+
+9. Switch to COLUMN SUBSETTING (2025) – Huge Performance Win
+ALTER TABLE fact_orders_flat ENABLE COLUMN_SUBSETTING = TRUE;
+
+10 .Apply MICRO-PARTITION COMPRESS REBUILD (rare but real)
+
+11 . Push Filters Early (Predicate Pushdown)
+❌ Slow :
+SELECT * 
+FROM (
+    SELECT * FROM fact_orders_flat
+    WHERE country_id = 4
+)
+WHERE order_date > '2023-01-01';
+
+✔ Correct :
+SELECT *  
+FROM fact_orders_flat
+WHERE country_id = 4
+AND order_date > '2023-01-01';
+
+12. Query Acceleration Service (QAS) – On-Demand Boost
+ALTER WAREHOUSE bi_wh SET 
+    QUERY_ACCELERATION = TRUE, 
+    QUERY_ACCELERATION_MAX_SCALE_FACTOR = 16;
+
+13. Use COMPUTE POOLS for High-Concurrency Pipelines
