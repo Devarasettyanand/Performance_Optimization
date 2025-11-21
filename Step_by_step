@@ -1,0 +1,143 @@
+#Create database + schema
+
+CREATE OR REPLACE DATABASE perf_lab;
+USE DATABASE perf_lab;
+
+CREATE OR REPLACE SCHEMA ecommerce;
+
+#Create a big FACT table (simulate 50M–100M rows) -Run this SQL 10–20 times to create large data volume
+
+CREATE OR REPLACE TABLE ecommerce.fact_orders AS
+SELECT 
+    SEQ8() AS order_id,
+    TO_DATE('2023-01-01') + UNIFORM(0, 365, RANDOM()) AS order_date,
+    UNIFORM(1, 10000000, RANDOM()) AS customer_id,
+    UNIFORM(50, 5000, RANDOM()) AS amount,
+    OBJECT_CONSTRUCT(
+        'payment_info', OBJECT_CONSTRUCT(
+            'method', ARRAY_CONSTRUCT('card', 'upi', 'wallet', 'cod')[UNIFORM(0, 3, RANDOM())]
+        ),
+        'device_info', OBJECT_CONSTRUCT(
+            'device_type', ARRAY_CONSTRUCT('mobile','desktop','tablet')[UNIFORM(0, 2, RANDOM())]
+        )
+    ) AS event_details,
+    UNIFORM(1, 10, RANDOM()) AS country_id
+FROM TABLE(GENERATOR(ROWCOUNT => 5000000));  --Repeat to reach 50M rows or more.
+
+#Verify size
+SELECT count(*) FROM ecommerce.fact_orders;
+
+
+#Ingest Data Out of Order (to simulate poor pruning) -- This is key to creating real performance problems.
+INSERT INTO ecommerce.fact_orders
+SELECT 
+    SEQ8() + 10000000 AS order_id,
+    TO_DATE('2022-01-01') + UNIFORM(0, 400, RANDOM()) AS order_date,
+    UNIFORM(1, 10000000, RANDOM()) AS customer_id,
+    UNIFORM(50, 5000, RANDOM()) AS amount,
+    OBJECT_CONSTRUCT(
+        'payment_info', OBJECT_CONSTRUCT(
+            'method', 'card'
+        ),
+        'device_info', OBJECT_CONSTRUCT(
+            'device_type', 'desktop'
+        )
+    ) AS event_details,
+    3 AS country_id
+FROM TABLE(GENERATOR(ROWCOUNT => 2000000)) ;
+#This makes your micro-partitions random → poor pruning → slow queries Same as real-world
+
+#Run Slow BI-Type Dashboard Queries
+#1. Query A — daily summary (classic BI)
+
+SELECT 
+    order_date,
+    SUM(amount) AS total_sales
+FROM ecommerce.fact_orders
+WHERE order_date BETWEEN '2023-04-01' AND '2023-04-30'
+GROUP BY 1;
+
+#2. JSON parsing (slow on purpose)
+
+SELECT 
+    country_id,
+    event_details:payment_info:method::string AS payment_method,
+    SUM(amount)
+FROM ecommerce.fact_orders
+WHERE order_date > '2023-06-01'
+GROUP BY 1,2;  --Run these with Query Profile → note scan size (TB).
+
+#Identify the Root Cause (Real Debugging)
+
+1. Find scan size.
+SELECT 
+    query_text,
+    bytes_scanned,
+    partitions_scanned,
+    partitions_total
+FROM table(information_schema.query_history())
+WHERE query_text ILIKE '%fact_orders%'
+ORDER BY start_time DESC;
+
+2. Analyze micro-partitions
+SELECT *
+FROM table(INFORMATION_SCHEMA.MICRO_PARTITIONS(
+    TABLE_NAME=>'FACT_ORDERS'
+));
+
+3. Identify heavy JSON re-parsing
+
+SELECT 
+    column_name, data_type
+FROM information_schema.columns
+WHERE table_name = 'FACT_ORDERS';
+
+#Apply Performance Fixes (Hands-On)
+
+Fix 1: Flatten semi-structured fields
+
+CREATE OR REPLACE TABLE ecommerce.fact_orders_flat AS
+SELECT 
+    order_id,
+    order_date,
+    customer_id,
+    amount,
+    event_details:payment_info:method::string AS payment_method,
+    event_details:device_info:device_type::string AS device_type,
+    country_id
+FROM ecommerce.fact_orders;
+
+Fix 2: Add Clustering (MOST IMPORTANT HANDS-ON)
+
+ALTER TABLE ecommerce.fact_orders_flat
+CLUSTER BY (order_date, country_id);
+
+ALTER TABLE ecommerce.fact_orders_flat RECLUSTER;
+
+Fix 3: Create Aggregated Table (Mimic Materialized Layer)
+
+CREATE OR REPLACE TABLE ecommerce.daily_sales AS
+SELECT 
+    order_date,
+    country_id,
+    SUM(amount) AS total_sales
+FROM ecommerce.fact_orders_flat
+GROUP BY 1,2;
+
+Fix 4: Simulate Multi-Cluster Warehouse Usage
+
+ALTER WAREHOUSE compute_wh SET 
+    MIN_CLUSTER_COUNT = 1,
+    MAX_CLUSTER_COUNT = 3,
+    SCALING_POLICY = 'ECONOMY';
+
+
+
+
+
+
+
+
+
+
+
